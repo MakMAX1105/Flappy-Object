@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <style>
+            :root {
+                --bg1: #0f1724;
+                --bg2: #0b2545;
+                --accent: #ff7a59;
+                --pipe: #2ecc71;
+            }
+
+            html,
+            body {
+                height: 100%;
+                margin: 0;
+                font-family: Segoe UI, Roboto, Arial, sans-serif;
+                background: linear-gradient(180deg, var(--bg1), var(--bg2));
+                color: #e6eef8;
+            }
+
+            .game-wrap {
+                display: block;
+            }
+
+            canvas {
+                position: fixed;
+                top: 0;
+                left: 0;
+                width: 100vw;
+                height: 100vh;
+                border-radius: 0;
+                box-shadow: none;
+                background: transparent;
+                touch-action: none;
+            }
+
+            .controls {
+                position: fixed;
+                right: 20px;
+                top: 20px;
+                display: flex;
+                gap: 12px;
+                align-items: center;
+                z-index: 9999;
+            }
+
+            .btn {
+                background: linear-gradient(180deg, #fff1, #ffffff00);
+                border: none;
+                padding: 12px 18px;
+                border-radius: 999px;
+                color: #04122a;
+                font-weight: 700;
+                cursor: pointer;
+                box-shadow: 0 6px 18px rgba(255, 122, 89, 0.18);
+                transition: transform 0.12s;
+            }
+
+            .btn:active {
+                transform: translateY(2px) scale(0.995);
+            }
+
+            .hint {
+                opacity: 0.85;
+                font-size: 14px;
+            }
+        </style>
+    </head>
+    <body onload="startGame()">
+        <div class="game-wrap">
+            <canvas id="gameCanvas"></canvas>
+            <div class="controls">
+                <button id="restartBtn" class="btn" style="display:none">Restart</button>
+                <div class="hint">Tap/click anywhere (or press Space) to jump</div>
+            </div>
+        </div>
+        <script>
+            // Modernized Flappy-like game visuals: responsive canvas, parallax, particles, shadows
+            var myGamePiece;
+            var myObstacles = [];
+            var myScore;
+            var gameRunning = true;
+
+            // Centralized gameplay configuration: edit these values to tune the game
+            const CONFIG = {
+                PLAYER_WIDTH: 64,
+                PLAYER_HEIGHT: 48,
+                NORMAL_GRAVITY: 0.28,
+                JUMP_IMPULSE: -0.8,
+                OBSTACLE_WIDTH: 96,
+                OBSTACLE_MIN_HEIGHT: 60,
+                OBSTACLE_MAX_HEIGHT_RATIO: 0.5, // fraction of canvas height
+                GAP_MIN: 160,
+                GAP_MAX: 300,
+                OBSTACLE_SPEED: 4.6, // pixels per frame
+                SPAWN_INTERVAL: 100, // frames between spawns
+                PARTICLE_MAX: 50,
+                SCORE_DIV: 100
+            };
+
+            function startGame() {
+                const canvas = document.getElementById('gameCanvas');
+                myGameArea.canvas = canvas;
+                myGameArea.start();
+                // use scaled sizes where available (set in resize)
+                const pw = (myGameArea.scaled && myGameArea.scaled.PLAYER_WIDTH) || CONFIG.PLAYER_WIDTH;
+                const ph = (myGameArea.scaled && myGameArea.scaled.PLAYER_HEIGHT) || CONFIG.PLAYER_HEIGHT;
+                myGamePiece = new component(pw, ph, null, Math.round(80 * (myGameArea.scale || 1)), Math.round(myGameArea.height * 0.28), 'player');
+                myGamePiece.gravity = CONFIG.NORMAL_GRAVITY;
+                const fontSize = (myGameArea.scaled && myGameArea.scaled.FONT_SIZE) ? (myGameArea.scaled.FONT_SIZE + 'px') : '28px';
+                myScore = new component(fontSize, 'Segoe UI', '#ffffff', 20, 40, 'text');
+
+                // input: entire canvas responds to pointer/touch; Space still works
+                canvas.addEventListener('pointerdown', function (e) {
+                    e.preventDefault();
+                    accelerate(CONFIG.JUMP_IMPULSE);
+                });
+
+                canvas.addEventListener('pointerup', function (e) {
+                    e.preventDefault();
+                    accelerate(CONFIG.NORMAL_GRAVITY);
+                });
+
+                canvas.addEventListener('pointercancel', function (e) {
+                    e.preventDefault();
+                    accelerate(CONFIG.NORMAL_GRAVITY);
+                });
+
+                canvas.addEventListener('pointerout', function (e) {
+                    e.preventDefault();
+                    accelerate(CONFIG.NORMAL_GRAVITY);
+                });
+
+                // touch fallback (prevent scrolling)
+                canvas.addEventListener(
+                    'touchstart',
+                    function (e) {
+                        e.preventDefault();
+                        accelerate(CONFIG.JUMP_IMPULSE);
+                    },
+                    { passive: false }
+                );
+
+                canvas.addEventListener('touchend', function (e) {
+                    e.preventDefault();
+                    accelerate(CONFIG.NORMAL_GRAVITY);
+                });
+
+                window.addEventListener('keydown', function (e) {
+                    if (e.code === 'Space') {
+                        accelerate(CONFIG.JUMP_IMPULSE);
+                    }
+                });
+
+                window.addEventListener('keyup', function (e) {
+                    if (e.code === 'Space') {
+                        accelerate(CONFIG.NORMAL_GRAVITY);
+                    }
+                });
+                // restart button
+                const restartBtn = document.getElementById('restartBtn');
+                if (restartBtn) {
+                    restartBtn.style.display = 'none';
+                    restartBtn.addEventListener('click', resetGame);
+                }
+            }
+
+            var myGameArea = {
+                canvas: null,
+                ctx: null,
+                frameNo: 0,
+                lastTime: 0,
+                dpr: window.devicePixelRatio || 1,
+
+                start: function () {
+                    this.ctx = this.canvas.getContext('2d');
+                    this.resize();
+                    window.addEventListener('resize', () => this.resize());
+                    this.frameNo = 0;
+                    this.lastTime = performance.now();
+                    this.particles = [];
+                    requestAnimationFrame(loop);
+                },
+
+                resize: function () {
+                    const w = window.innerWidth;
+                    const h = window.innerHeight;
+                    this.canvas.style.width = w + 'px';
+                    this.canvas.style.height = h + 'px';
+                    this.canvas.width = Math.round(w * this.dpr);
+                    this.canvas.height = Math.round(h * this.dpr);
+                    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+                    this.width = w;
+                    this.height = h;
+                        // compute scale factor and scaled gameplay sizes for mobile
+                        this.scale = Math.min(this.width / 1280, this.height / 720) || 1;
+                        const s = this.scale;
+                        this.scaled = {
+                            PLAYER_WIDTH: Math.max(28, Math.round(CONFIG.PLAYER_WIDTH * s)),
+                            PLAYER_HEIGHT: Math.max(20, Math.round(CONFIG.PLAYER_HEIGHT * s)),
+                            OBSTACLE_WIDTH: Math.max(36, Math.round(CONFIG.OBSTACLE_WIDTH * s)),
+                            OBSTACLE_MIN_HEIGHT: Math.max(24, Math.round(CONFIG.OBSTACLE_MIN_HEIGHT * s)),
+                            GAP_MIN: Math.max(60, Math.round(CONFIG.GAP_MIN * s)),
+                            GAP_MAX: Math.max(100, Math.round(CONFIG.GAP_MAX * s)),
+                            FONT_SIZE: Math.max(12, Math.round(28 * s))
+                        };
+                },
+
+                clear: function () {
+                    this.ctx.clearRect(0, 0, this.width, this.height);
+                }
+            };
+
+            function component(width, height, color, x, y, type) {
+                this.type = type || '';
+                this.width = width;
+                this.height = height;
+                this.color = color;
+                this.x = x;
+                this.y = y;
+                this.speedX = 0;
+                this.speedY = 0;
+                this.gravity = 0;
+                this.gravitySpeed = 0;
+                this.text = '';
+
+                this.update = function () {
+                    const ctx = myGameArea.ctx;
+
+                    if (this.type === 'text') {
+                        ctx.font = this.width + ' ' + this.height;
+                        ctx.fillStyle = this.color;
+                        ctx.shadowColor = 'rgba(0,0,0,0.6)';
+                        ctx.shadowBlur = 8;
+                        ctx.fillText(this.text, this.x, this.y);
+                        ctx.shadowBlur = 0;
+                    } else if (this.type === 'player') {
+                        // draw a rounded, glossy player with glow
+                        ctx.save();
+                        ctx.translate(this.x + this.width / 2, this.y + this.height / 2);
+                        const tilt = Math.max(-0.5, Math.min(0.5, this.gravitySpeed / 8));
+                        ctx.rotate(tilt);
+                        ctx.shadowColor = 'rgba(255,122,89,0.9)';
+                        ctx.shadowBlur = 18;
+                        const grad = ctx.createLinearGradient(
+                            -this.width / 2,
+                            -this.height / 2,
+                            this.width / 2,
+                            this.height / 2
+                        );
+                        grad.addColorStop(0, '#ff9b6b');
+                        grad.addColorStop(1, '#ff5a3a');
+                        roundRect(ctx, -this.width / 2, -this.height / 2, this.width, this.height, 10, grad, '#111');
+                        ctx.restore();
+                    } else {
+                        // obstacle: pipe style
+                        ctx.save();
+                        ctx.shadowColor = 'rgba(0,0,0,0.45)';
+                        ctx.shadowBlur = 10;
+                        const grad = ctx.createLinearGradient(this.x, this.y, this.x + this.width, this.y + this.height);
+                        grad.addColorStop(0, '#3fd07a');
+                        grad.addColorStop(1, '#1fa64b');
+                        roundRect(ctx, this.x, this.y, this.width, this.height, 8, grad, '#0b3b1f');
+                        ctx.restore();
+                    }
+                };
+
+                this.newPos = function () {
+                    this.gravitySpeed += this.gravity;
+                    this.x += this.speedX;
+                    this.y += this.speedY + this.gravitySpeed;
+                    this.hitBottom();
+                };
+
+                this.hitBottom = function () {
+                    var rockbottom = myGameArea.height - this.height;
+                    if (this.y > rockbottom) {
+                        this.y = rockbottom;
+                        this.gravitySpeed = 0;
+                    }
+                    if (this.y < 0) {
+                        this.y = 0;
+                        this.gravitySpeed = 0;
+                    }
+                };
+
+                this.crashWith = function (otherobj) {
+                    var myleft = this.x,
+                        myright = this.x + this.width,
+                        mytop = this.y,
+                        mybottom = this.y + this.height;
+                    var otherleft = otherobj.x,
+                        otherright = otherobj.x + otherobj.width,
+                        othertop = otherobj.y,
+                        otherbottom = otherobj.y + otherobj.height;
+                    if (mybottom < othertop || mytop > otherbottom || myright < otherleft || myleft > otherright) return false;
+                    return true;
+                };
+            }
+
+            function roundRect(ctx, x, y, w, h, r, fillStyle, strokeStyle) {
+                const radius = typeof r === 'number' ? r : 6;
+                ctx.beginPath();
+                ctx.moveTo(x + radius, y);
+                ctx.arcTo(x + w, y, x + w, y + h, radius);
+                ctx.arcTo(x + w, y + h, x, y + h, radius);
+                ctx.arcTo(x, y + h, x, y, radius);
+                ctx.arcTo(x, y, x + w, y, radius);
+                ctx.closePath();
+                if (fillStyle) {
+                    ctx.fillStyle = fillStyle;
+                    ctx.fill();
+                }
+                if (strokeStyle) {
+                    ctx.strokeStyle = strokeStyle;
+                    ctx.stroke();
+                }
+            }
+
+            // background/parallax/particles
+            function drawBackground(ctx, t) {
+                // sky gradient
+                const g = ctx.createLinearGradient(0, 0, 0, myGameArea.height);
+                g.addColorStop(0, '#071029');
+                g.addColorStop(1, '#0b2545');
+                ctx.fillStyle = g;
+                ctx.fillRect(0, 0, myGameArea.width, myGameArea.height);
+                // moving stars/particles
+                for (let p of myGameArea.particles) {
+                    ctx.globalAlpha = p.a;
+                    ctx.fillStyle = 'rgba(255,255,255,0.9)';
+                    ctx.beginPath();
+                    ctx.arc(p.x - (t * p.speed % myGameArea.width), p.y, p.r, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+                ctx.globalAlpha = 1;
+            }
+
+            function spawnParticles() {
+                if (myGameArea.particles.length < CONFIG.PARTICLE_MAX) {
+                    for (let i = 0; i < 10; i++)
+                        myGameArea.particles.push({
+                            x: Math.random() * myGameArea.width,
+                            y: Math.random() * myGameArea.height * 0.6,
+                            r: Math.random() * 2 + 0.3,
+                            a: Math.random() * 0.6 + 0.15,
+                            speed: Math.random() * 0.2 + 0.05
+                        });
+                }
+            }
+
+            function updateGameArea(delta) {
+                if (!gameRunning) return;
+                myGameArea.clear();
+                myGameArea.frameNo++;
+                const t = performance.now() * 0.001;
+                drawBackground(myGameArea.ctx, t);
+                spawnParticles();
+
+                // spawn obstacles
+                if (myGameArea.frameNo === 1 || everyinterval(CONFIG.SPAWN_INTERVAL)) {
+                    const x = myGameArea.width;
+                    const minH = (myGameArea.scaled && myGameArea.scaled.OBSTACLE_MIN_HEIGHT) || CONFIG.OBSTACLE_MIN_HEIGHT;
+                    const maxH = Math.floor(myGameArea.height * CONFIG.OBSTACLE_MAX_HEIGHT_RATIO);
+                    const height = Math.floor(Math.random() * (maxH - minH) + minH);
+                    const gapMin = (myGameArea.scaled && myGameArea.scaled.GAP_MIN) || CONFIG.GAP_MIN;
+                    const gapMax = (myGameArea.scaled && myGameArea.scaled.GAP_MAX) || CONFIG.GAP_MAX;
+                    const gap = Math.floor(Math.random() * (gapMax - gapMin) + gapMin);
+                    const pipeW = (myGameArea.scaled && myGameArea.scaled.OBSTACLE_WIDTH) || CONFIG.OBSTACLE_WIDTH;
+                    myObstacles.push(new component(pipeW, height, null, x, 0));
+                    const bottomHeight = myGameArea.height - height - gap;
+                    myObstacles.push(new component(pipeW, bottomHeight, null, x, height + gap));
+                }
+
+                // move & draw obstacles
+                for (let i = myObstacles.length - 1; i >= 0; i--) {
+                    const ob = myObstacles[i];
+                    ob.x -= CONFIG.OBSTACLE_SPEED; // use configured speed
+                    ob.update();
+                    // remove offscreen
+                    if (ob.x + ob.width < -20) myObstacles.splice(i, 1);
+                    if (myGamePiece.crashWith(ob)) {
+                        gameRunning = false;
+                        drawGameOver();
+                        return;
+                    }
+                }
+
+                myScore.text = 'SCORE: ' + Math.floor(myGameArea.frameNo / 10);
+                myScore.update();
+                myGamePiece.newPos();
+                myGamePiece.update();
+            }
+
+            function loop(now) {
+                const delta = now - myGameArea.lastTime;
+                myGameArea.lastTime = now;
+                updateGameArea(delta);
+                if (gameRunning) requestAnimationFrame(loop);
+            }
+
+            function everyinterval(n) {
+                return myGameArea.frameNo % n === 0;
+            }
+
+            function accelerate(n) {
+                myGamePiece.gravity = n;
+            }
+
+            function drawGameOver() {
+                const ctx = myGameArea.ctx;
+                ctx.save();
+                ctx.fillStyle = 'rgba(2,6,23,0.6)';
+                ctx.fillRect(0, 0, myGameArea.width, myGameArea.height);
+                ctx.fillStyle = '#fff';
+                ctx.font = '36px Segoe UI';
+                ctx.textAlign = 'center';
+                ctx.fillText('GAME OVER', myGameArea.width / 2, myGameArea.height / 2 - 20);
+                ctx.font = '18px Segoe UI';
+                ctx.fillText('Press Refresh to try again', myGameArea.width / 2, myGameArea.height / 2 + 20);
+                ctx.restore();
+
+                // reveal restart button overlay if present
+                const restartBtn = document.getElementById('restartBtn');
+                if (restartBtn) restartBtn.style.display = 'inline-block';
+            }
+
+            // initial particle population
+            myGameArea.particles = [];
+
+            function resetGame() {
+                // clear obstacles and particles, reset frame and player
+                myObstacles.length = 0;
+                myGameArea.particles.length = 0;
+                myGameArea.frameNo = 0;
+                myScore.text = 'SCORE: 0';
+                myScore.update();
+                if (myGamePiece) {
+                    myGamePiece.x = Math.round(80 * (myGameArea.scale || 1));
+                    myGamePiece.y = Math.round(myGameArea.height * 0.28);
+                    myGamePiece.gravitySpeed = 0;
+                    myGamePiece.width = (myGameArea.scaled && myGameArea.scaled.PLAYER_WIDTH) || CONFIG.PLAYER_WIDTH;
+                    myGamePiece.height = (myGameArea.scaled && myGameArea.scaled.PLAYER_HEIGHT) || CONFIG.PLAYER_HEIGHT;
+                }
+                gameRunning = true;
+                const restartBtn = document.getElementById('restartBtn');
+                if (restartBtn) restartBtn.style.display = 'none';
+                myGameArea.clear();
+                requestAnimationFrame(loop);
+            }
+        </script>
+    </body>
+</html>
